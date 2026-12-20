@@ -2,7 +2,8 @@
 
 A serverless and hybrid AWS file registry built in **AWS Academy Learner Lab (`us-east-1`)** across two phases: a manual **Console Build** (Part 1) and an automated **CloudFormation** deployment (Part 2) defined in [`project.yaml`](./project.yaml). Users upload files through a web interface that validates file types, stores approved files in Amazon S3, records metadata in MySQL, triggers email notifications, and logs/alarms on rejected uploads alongside a separate admin dashboard and daily summary emails.
 
-> **Score:** 105% + Extra Credit on both Part 1 and Part 2
+> **Score:** 105% + Extra Credit on both Part 1 and Part 2 
+> **Author:** Joanna Pham 
 
 ## Architecture Overview
 
@@ -32,4 +33,4 @@ aws cloudformation deploy \
   --template-file project.yaml \
   --stack-name cloudvault \
   --region us-east-1 \
-  --capabilities CAPABILITY_NAMED_IAM
+  --capabilities CAPABILITY_JOANNAPHAM_IAM

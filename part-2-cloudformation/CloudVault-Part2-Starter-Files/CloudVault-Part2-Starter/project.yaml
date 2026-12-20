@@ -1,0 +1,753 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: CloudVault final project. VPC, RDS MySQL, Lambda, REST API, S3 website, SNS, CloudWatch alarm, EC2 admin server.
+
+Parameters:
+  StageName:
+    Type: String
+    Description: Short lowercase name used in resource names, for example your first name.
+    AllowedPattern: "[a-z][a-z0-9-]{1,15}"
+  CodeBucketName:
+    Type: String
+    Description: Bucket that holds the Lambda zip files and the layer zip.
+  UploadBucketName:
+    Type: String
+    Description: Bucket for uploaded files. Must be globally unique.
+  WebsiteBucketName:
+    Type: String
+    Description: Bucket for the static website. Must be globally unique.
+  AlertEmail:
+    Type: String
+    Description: Email address that receives the SNS notices.
+  DBPassword:
+    Type: String
+    NoEcho: true
+    MinLength: 8
+    Description: Master password for the RDS database. Letters and numbers only.
+    AllowedPattern: "[A-Za-z0-9]+"
+  KeyName:
+    Type: String
+    Default: vockey
+    Description: EC2 key pair.
+  UploadTimeout:
+    Type: Number
+    Default: 15
+    Description: Timeout in seconds for the Upload-File function.
+  LayerZip:
+    Type: String
+    Default: pymysql-layer.zip
+  UploadFileZip:
+    Type: String
+    Default: upload_file.zip
+  ListFilesZip:
+    Type: String
+    Default: list_files.zip
+  DailyReportZip:
+    Type: String
+    Default: daily_report.zip
+  InitDatabaseZip:
+    Type: String
+    Default: init_database.zip
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/canonical/ubuntu/server/26.04/stable/current/amd64/hvm/ebs-gp3/ami-id
+
+Resources:
+  # ---------------------------------------------------------------- network
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub ${StageName}-cloudvault-vpc
+
+  PublicSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub ${StageName}-public-1
+
+  PrivateSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.2.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      Tags:
+        - Key: Name
+          Value: !Sub ${StageName}-private-1
+
+  PrivateSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.3.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      Tags:
+        - Key: Name
+          Value: !Sub ${StageName}-private-2
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: Name
+          Value: !Sub ${StageName}-public-rt
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: Name
+          Value: !Sub ${StageName}-private-rt
+
+  PublicSubnetAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet
+      RouteTableId: !Ref PublicRouteTable
+
+  PrivateSubnet1Assoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet1
+      RouteTableId: !Ref PrivateRouteTable
+
+  PrivateSubnet2Assoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet2
+      RouteTableId: !Ref PrivateRouteTable
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub ${StageName}-igw
+
+  AttachGateway:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: AttachGateway
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  NatEip:
+    Type: AWS::EC2::EIP
+    DependsOn: AttachGateway
+    Properties:
+      Domain: vpc
+
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatEip.AllocationId
+      SubnetId: !Ref PublicSubnet
+
+  PrivateRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+
+  # ------------------------------------------------------- security groups
+  WebSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Admin server. HTTP and SSH from anywhere.
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 0.0.0.0/0
+
+  LambdaSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Lambda functions. No inbound rules.
+      VpcId: !Ref Vpc
+
+  # ------------------------------------------------------------
+  # TODO 3: Database security group (you write this one)
+  #   Goal: the database accepts MySQL (TCP 3306) only from the Lambda and web security groups.
+  #   Part 1 link: this is the db-sg you built in Task 3, with its two inbound rules.
+  #   Copy the pattern: LambdaSecurityGroup and WebSecurityGroup above show how a security group is written.
+  #   Hint 1: refer to another resource with !Ref LogicalId. Do not type an id or a CIDR.
+  #   Hint 2: a rule that allows another security group uses SourceSecurityGroupId, not CidrIp.
+  #   Hint 3: you need two rules in the list, one for each source group.
+  #   Replace every ___ below. Docs: https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/aws-properties-ec2-security-group-ingress.html
+  # ------------------------------------------------------------
+  DbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: ___
+      VpcId: !Ref ___
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: ___
+          ToPort: ___
+          SourceSecurityGroupId: !Ref ___
+        - IpProtocol: tcp
+          FromPort: ___
+          ToPort: ___
+          SourceSecurityGroupId: !Ref ___
+
+  # --------------------------------------------------------------- database
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Private subnets for CloudVault
+      SubnetIds:
+        - !Ref PrivateSubnet1
+        - !Ref PrivateSubnet2
+
+  Database:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    Properties:
+      DBInstanceIdentifier: !Sub ${StageName}-cloudvault-db
+      DBInstanceClass: db.t3.micro
+      Engine: mysql
+      EngineVersion: "8.4.11"
+      AllocatedStorage: "20"
+      DBName: cloudvault
+      MasterUsername: admin
+      MasterUserPassword: !Ref DBPassword
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      VPCSecurityGroups:
+        - !Ref DbSecurityGroup
+      PubliclyAccessible: false
+      MultiAZ: false
+      BackupRetentionPeriod: 0
+
+  # ---------------------------------------------------------------- storage
+  UploadBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Ref UploadBucketName
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: false
+        BlockPublicPolicy: false
+        IgnorePublicAcls: false
+        RestrictPublicBuckets: false
+
+  UploadBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref UploadBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: PublicRead
+            Effect: Allow
+            Principal: "*"
+            Action: s3:GetObject
+            Resource: !Sub arn:aws:s3:::${UploadBucketName}/*
+
+  WebsiteBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Ref WebsiteBucketName
+      WebsiteConfiguration:
+        IndexDocument: index.html
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: false
+        BlockPublicPolicy: false
+        IgnorePublicAcls: false
+        RestrictPublicBuckets: false
+
+  WebsiteBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref WebsiteBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: PublicRead
+            Effect: Allow
+            Principal: "*"
+            Action: s3:GetObject
+            Resource: !Sub arn:aws:s3:::${WebsiteBucketName}/*
+
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub ${StageName}-CloudVault-Alerts
+
+  AlertSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  # ------------------------------------------------------- Parameter Store
+  # ------------------------------------------------------------
+  # TODO 5: Three Parameter Store parameters (you write these)
+  #   Goal: the Lambda functions and the admin server read their settings from these parameters.
+  #   Part 1 link: the six /cloudvault/ parameters from Task 7. Three of them are already written below (DB_NAME, DB_USER, DB_PASSWORD).
+  #   Copy the pattern: DbNameParam below shows the layout. Names add the stage: !Sub /cloudvault/${StageName}/NAME
+  #   Hint 1: !Sub lets you put ${StageName} inside a string.
+  #   Hint 2: DB_HOST is the database endpoint. Use !GetAtt Database.Endpoint.Address
+  #   Hint 3: TOPIC_ARN is !Ref of the SNS topic resource (AlertTopic). UPLOAD_BUCKET is !Ref of UploadBucket.
+  #   Write DbHostParam first, then repeat the pattern for TopicArnParam and UploadBucketParam.
+  #   Docs: https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/aws-resource-ssm-parameter.html
+  # ------------------------------------------------------------
+  DbHostParam:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub ___
+      Type: ___
+      Value: !GetAtt ___
+
+  # TopicArnParam   : name /cloudvault/${StageName}/TOPIC_ARN, value is the SNS topic ARN
+  # UploadBucketParam : name /cloudvault/${StageName}/UPLOAD_BUCKET, value is the uploads bucket name
+  # Write both resources here, using DbHostParam as your pattern.
+
+
+  DbNameParam:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /cloudvault/${StageName}/DB_NAME
+      Type: String
+      Value: cloudvault
+
+  DbUserParam:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /cloudvault/${StageName}/DB_USER
+      Type: String
+      Value: admin
+
+  DbPasswordParam:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /cloudvault/${StageName}/DB_PASSWORD
+      Type: String
+      Value: !Ref DBPassword
+
+  # ----------------------------------------------------------------- Lambda
+  PymysqlLayer:
+    Type: AWS::Lambda::LayerVersion
+    Properties:
+      LayerName: !Sub ${StageName}-pymysql-layer
+      CompatibleRuntimes:
+        - python3.13
+      Content:
+        S3Bucket: !Ref CodeBucketName
+        S3Key: !Ref LayerZip
+
+  InitDatabaseFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: PrivateRoute
+    Properties:
+      FunctionName: !Sub ${StageName}-Init-Database
+      Runtime: python3.13
+      Handler: init_database.lambda_handler
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/LabRole
+      Timeout: 30
+      Layers:
+        - !Ref PymysqlLayer
+      Code:
+        S3Bucket: !Ref CodeBucketName
+        S3Key: !Ref InitDatabaseZip
+      VpcConfig:
+        SubnetIds:
+          - !Ref PrivateSubnet1
+          - !Ref PrivateSubnet2
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroup
+      Environment:
+        Variables:
+          PARAM_PREFIX: !Sub /cloudvault/${StageName}
+
+  UploadFileFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: PrivateRoute
+    Properties:
+      FunctionName: !Sub ${StageName}-Upload-File
+      Runtime: python3.13
+      Handler: upload_file.lambda_handler
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/LabRole
+      Timeout: !Ref UploadTimeout
+      Layers:
+        - !Ref PymysqlLayer
+      Code:
+        S3Bucket: !Ref CodeBucketName
+        S3Key: !Ref UploadFileZip
+      VpcConfig:
+        SubnetIds:
+          - !Ref PrivateSubnet1
+          - !Ref PrivateSubnet2
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroup
+      Environment:
+        Variables:
+          PARAM_PREFIX: !Sub /cloudvault/${StageName}
+
+  ListFilesFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: PrivateRoute
+    Properties:
+      FunctionName: !Sub ${StageName}-List-Files
+      Runtime: python3.13
+      Handler: list_files.lambda_handler
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/LabRole
+      Timeout: 15
+      Layers:
+        - !Ref PymysqlLayer
+      Code:
+        S3Bucket: !Ref CodeBucketName
+        S3Key: !Ref ListFilesZip
+      VpcConfig:
+        SubnetIds:
+          - !Ref PrivateSubnet1
+          - !Ref PrivateSubnet2
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroup
+      Environment:
+        Variables:
+          PARAM_PREFIX: !Sub /cloudvault/${StageName}
+
+  DailyReportFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: PrivateRoute
+    Properties:
+      FunctionName: !Sub ${StageName}-Daily-Report
+      Runtime: python3.13
+      Handler: daily_report.lambda_handler
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/LabRole
+      Timeout: 30
+      Layers:
+        - !Ref PymysqlLayer
+      Code:
+        S3Bucket: !Ref CodeBucketName
+        S3Key: !Ref DailyReportZip
+      VpcConfig:
+        SubnetIds:
+          - !Ref PrivateSubnet1
+          - !Ref PrivateSubnet2
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroup
+      Environment:
+        Variables:
+          PARAM_PREFIX: !Sub /cloudvault/${StageName}
+
+  # -------------------------------------------------------------------- API
+  CloudVaultApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub ${StageName}-cloudvault-api
+      EndpointConfiguration:
+        Types:
+          - REGIONAL
+      Body:
+        swagger: "2.0"
+        info:
+          title: CloudVault
+          version: "1.0"
+        paths:
+          /upload:
+            post:
+              responses:
+                "200":
+                  description: ok
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                uri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${UploadFileFunction.Arn}/invocations
+            options:
+              consumes:
+                - application/json
+              produces:
+                - application/json
+              responses:
+                "200":
+                  description: ok
+                  headers:
+                    Access-Control-Allow-Origin:
+                      type: string
+                    Access-Control-Allow-Methods:
+                      type: string
+                    Access-Control-Allow-Headers:
+                      type: string
+              x-amazon-apigateway-integration:
+                type: mock
+                requestTemplates:
+                  application/json: '{"statusCode": 200}'
+                responses:
+                  default:
+                    statusCode: "200"
+                    responseParameters:
+                      method.response.header.Access-Control-Allow-Origin: "'*'"
+                      method.response.header.Access-Control-Allow-Methods: "'GET,POST,OPTIONS'"
+                      method.response.header.Access-Control-Allow-Headers: "'content-type'"
+          /files:
+            get:
+              responses:
+                "200":
+                  description: ok
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                uri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ListFilesFunction.Arn}/invocations
+            options:
+              consumes:
+                - application/json
+              produces:
+                - application/json
+              responses:
+                "200":
+                  description: ok
+                  headers:
+                    Access-Control-Allow-Origin:
+                      type: string
+                    Access-Control-Allow-Methods:
+                      type: string
+                    Access-Control-Allow-Headers:
+                      type: string
+              x-amazon-apigateway-integration:
+                type: mock
+                requestTemplates:
+                  application/json: '{"statusCode": 200}'
+                responses:
+                  default:
+                    statusCode: "200"
+                    responseParameters:
+                      method.response.header.Access-Control-Allow-Origin: "'*'"
+                      method.response.header.Access-Control-Allow-Methods: "'GET,POST,OPTIONS'"
+                      method.response.header.Access-Control-Allow-Headers: "'content-type'"
+
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    Properties:
+      RestApiId: !Ref CloudVaultApi
+
+  ApiStage:
+    Type: AWS::ApiGateway::Stage
+    Properties:
+      RestApiId: !Ref CloudVaultApi
+      DeploymentId: !Ref ApiDeployment
+      StageName: prod
+
+  UploadApiPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref UploadFileFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${CloudVaultApi}/*/*
+
+  ListApiPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref ListFilesFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${CloudVaultApi}/*/*
+
+  # ------------------------------------------------- schedule and monitoring
+  DailySchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub ${StageName}-CloudVault-Daily-Report
+      ScheduleExpression: rate(1 days)
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      Target:
+        Arn: !GetAtt DailyReportFunction.Arn
+        RoleArn: !Sub arn:aws:iam::${AWS::AccountId}:role/LabRole
+
+  # ------------------------------------------------------------
+  # TODO 7: CloudWatch alarm on rejected uploads (you write this one)
+  #   Goal: one rejected upload sends you an email.
+  #   Part 1 link: the CloudVault-Rejected-Uploads alarm from Task 13. Each console setting has a property below.
+  #   Console to YAML:  Namespace = ApiGateway namespace (AWS/ApiGateway). Metric = 4XXError.
+  #     Dimensions: ApiName and Stage. Statistic Sum. Period 1 minute = 60 seconds.
+  #     Threshold type Static, Greater/Equal 1 = GreaterThanOrEqualToThreshold. Notification = the SNS topic.
+  #   Hint 1: Dimensions is a list of Name and Value pairs.
+  #   Hint 2: the API name is the stage name plus -cloudvault-api. The stage is prod.
+  #   Hint 3: AlarmActions is a list. Put !Ref AlertTopic in it.
+  #   Hint 4: TreatMissingData notBreaching keeps the alarm green when no uploads happen.
+  #   Replace every ___ below. Docs: https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/aws-properties-cw-alarm.html
+  # ------------------------------------------------------------
+  RejectedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ___
+      Namespace: ___
+      MetricName: ___
+      Dimensions:
+        - Name: ApiName
+          Value: !Sub ___
+        - Name: Stage
+          Value: ___
+      Statistic: ___
+      Period: ___
+      EvaluationPeriods: 1
+      Threshold: ___
+      ComparisonOperator: ___
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref ___
+
+  # ----------------------------------------------------------- admin server
+  AdminServer:
+    Type: AWS::EC2::Instance
+    DependsOn: PublicRoute
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: t3.micro
+      KeyName: !Ref KeyName
+      IamInstanceProfile: LabInstanceProfile
+      NetworkInterfaces:
+        - DeviceIndex: "0"
+          AssociatePublicIpAddress: true
+          SubnetId: !Ref PublicSubnet
+          GroupSet:
+            - !Ref WebSecurityGroup
+      Tags:
+        - Key: Name
+          Value: !Sub ${StageName}-cloudvault-admin
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          # CloudVault admin server. Paste this whole file into EC2 User data.
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -y
+          apt-get install -y python3-boto3 python3-pymysql python3-cryptography
+          mkdir -p /opt/cloudvault
+          cat > /opt/cloudvault/app.py << 'PYEOF'
+          import html
+          import os
+          from http.server import BaseHTTPRequestHandler, HTTPServer
+
+          import boto3
+          import pymysql
+
+          PREFIX = os.environ.get("PARAM_PREFIX", "/cloudvault")
+
+
+          def settings():
+              ssm = boto3.client("ssm", region_name=os.environ.get("AWS_DEFAULT_REGION", "us-east-1"))
+              out = {}
+              token = None
+              while True:
+                  args = {"Path": PREFIX, "Recursive": True, "WithDecryption": True}
+                  if token:
+                      args["NextToken"] = token
+                  resp = ssm.get_parameters_by_path(**args)
+                  for p in resp["Parameters"]:
+                      out[p["Name"].rsplit("/", 1)[1]] = p["Value"]
+                  token = resp.get("NextToken")
+                  if not token:
+                      return out
+
+
+          def query_all():
+              c = settings()
+              conn = pymysql.connect(
+                  host=c["DB_HOST"], user=c["DB_USER"], password=c["DB_PASSWORD"],
+                  database=c["DB_NAME"], connect_timeout=5, cursorclass=pymysql.cursors.DictCursor,
+              )
+              try:
+                  with conn.cursor() as cur:
+                      cur.execute("SELECT COUNT(*) AS n, COALESCE(SUM(size_bytes),0) AS b FROM files WHERE status='REGISTERED'")
+                      totals = cur.fetchone()
+                      cur.execute("SELECT COUNT(*) AS n FROM files WHERE status='REJECTED'")
+                      rejected = cur.fetchone()["n"]
+                      cur.execute("SELECT id, owner, filename, size_bytes, status, uploaded_at FROM files ORDER BY id DESC LIMIT 50")
+                      rows = cur.fetchall()
+              finally:
+                  conn.close()
+              return totals, rejected, rows
+
+
+          def page():
+              try:
+                  totals, rejected, rows = query_all()
+              except Exception as exc:
+                  return "<h1>CloudVault admin</h1><p>Database error: %s</p>" % html.escape(str(exc))
+              body = "".join(
+                  "<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>"
+                  % tuple(html.escape(str(r[k])) for k in ("id", "owner", "filename", "size_bytes", "status", "uploaded_at"))
+                  for r in rows
+              )
+              return (
+                  "<html><head><title>CloudVault admin</title></head>"
+                  "<body style='font-family:Arial,sans-serif;margin:30px'>"
+                  "<h1>CloudVault admin</h1>"
+                  "<p>Registered files: %s<br>Total size: %s bytes<br>Rejected uploads: %s</p>"
+                  "<table border='1' cellpadding='5' style='border-collapse:collapse'>"
+                  "<tr><th>ID</th><th>Owner</th><th>File</th><th>Bytes</th><th>Status</th><th>Time (UTC)</th></tr>"
+                  "%s</table></body></html>"
+                  % (totals["n"], totals["b"], rejected, body)
+              )
+
+
+          class Handler(BaseHTTPRequestHandler):
+              def do_GET(self):
+                  data = page().encode()
+                  self.send_response(200)
+                  self.send_header("Content-Type", "text/html; charset=utf-8")
+                  self.send_header("Content-Length", str(len(data)))
+                  self.end_headers()
+                  self.wfile.write(data)
+
+
+          if __name__ == "__main__":
+              HTTPServer(("0.0.0.0", 80), Handler).serve_forever()
+          PYEOF
+          cat > /etc/systemd/system/cloudvault-admin.service << 'SVCEOF'
+          [Unit]
+          Description=CloudVault admin page
+          After=network-online.target
+
+          [Service]
+          Environment=AWS_DEFAULT_REGION=us-east-1
+          Environment=PARAM_PREFIX=/cloudvault/${StageName}
+          ExecStart=/usr/bin/python3 /opt/cloudvault/app.py
+          Restart=always
+
+          [Install]
+          WantedBy=multi-user.target
+          SVCEOF
+          systemctl daemon-reload
+          systemctl enable --now cloudvault-admin
+
+Outputs:
+  ApiUrl:
+    Description: Invoke URL. Put it in ui/config.js.
+    Value: !Sub https://${CloudVaultApi}.execute-api.${AWS::Region}.amazonaws.com/prod
+  WebsiteURL:
+    Description: Static website endpoint.
+    Value: !GetAtt WebsiteBucket.WebsiteURL
+  AdminURL:
+    Description: Admin server page.
+    Value: !Sub http://${AdminServer.PublicIp}
+  DatabaseEndpoint:
+    Description: RDS endpoint.
+    Value: !GetAtt Database.Endpoint.Address

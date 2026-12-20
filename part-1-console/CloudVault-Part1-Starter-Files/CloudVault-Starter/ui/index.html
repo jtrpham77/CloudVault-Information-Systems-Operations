@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>CloudVault</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <h1>CloudVault</h1>
+  <p>Allowed file types: pdf, png, jpg, jpeg, txt, csv. Maximum size 3 MB.</p>
+
+  <div class="box">
+    <label>Your name <input id="owner" type="text" placeholder="for example abhiram"></label>
+    <label>File <input id="file" type="file"></label>
+    <button id="upload">Upload</button>
+    <p id="status"></p>
+  </div>
+
+  <h2>Registered files <button id="refresh">Refresh</button></h2>
+  <table>
+    <thead><tr><th>File</th><th>Owner</th><th>Size (bytes)</th><th>Uploaded (UTC)</th><th>Download</th></tr></thead>
+    <tbody id="rows"></tbody>
+  </table>
+
+  <script src="config.js"></script>
+  <script src="script.js"></script>
+</body>
+</html>

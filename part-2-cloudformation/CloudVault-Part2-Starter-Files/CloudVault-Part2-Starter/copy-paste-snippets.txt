@@ -1,0 +1,162 @@
+CIS 4355 Final Project: CloudVault
+Copy and paste snippets
+
+Open this file in a plain text editor. Copy only the lines between the markers.
+Words in CAPITAL LETTERS are placeholders. Replace them with your own values.
+
+
+=====================================================================
+BUCKET POLICY (Part 1, Task 5)
+Use on both buckets. Replace BUCKET-NAME in the last line with the name of
+the bucket you are editing, for example cloudvault-uploads-abhiram.
+=====================================================================
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "PublicRead",
+      "Effect": "Allow",
+      "Principal": "*",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::BUCKET-NAME/*"
+    }
+  ]
+}
+
+
+=====================================================================
+PARAMETER STORE NAMES (Part 1, Task 7)
+Type String, tier Standard. Create all six.
+=====================================================================
+/cloudvault/UPLOAD_BUCKET     value: your uploads bucket name
+/cloudvault/TOPIC_ARN         value: the SNS topic ARN from Task 6
+/cloudvault/DB_HOST           value: the RDS endpoint from Task 4
+/cloudvault/DB_NAME           value: cloudvault
+/cloudvault/DB_USER           value: admin
+/cloudvault/DB_PASSWORD       value: your database password from Task 4
+
+Names only, one per line:
+/cloudvault/UPLOAD_BUCKET
+/cloudvault/TOPIC_ARN
+/cloudvault/DB_HOST
+/cloudvault/DB_NAME
+/cloudvault/DB_USER
+/cloudvault/DB_PASSWORD
+
+
+=====================================================================
+LAMBDA FUNCTIONS (Part 1, Task 8)
+All four: Python 3.13, x86_64, existing role LabRole, VPC cloudvault-vpc,
+subnets private-1 and private-2, security group lambda-sg, layer
+pymysql-layer version 1.
+=====================================================================
+Function name     Code file (lambdas/)    Timeout
+Init-Database     init_database.py        30 seconds
+Upload-File       upload_file.py          15 seconds
+List-Files        list_files.py           15 seconds
+Daily-Report      daily_report.py         30 seconds
+
+Layer name:       pymysql-layer
+Layer file:       lambda-zips/pymysql-layer.zip
+Layer runtime:    Python 3.13
+Layer architecture: x86_64
+
+
+=====================================================================
+TEST EVENT (Part 1 Tasks 9 and 14, Part 2 Step 4)
+Event name t1. Delete everything in the Event JSON box and paste only this.
+=====================================================================
+{}
+
+
+=====================================================================
+API GATEWAY (Part 1, Task 10)
+=====================================================================
+API name:                 cloudvault-api
+Endpoint type:            Regional
+Security policy:          SecurityPolicy_TLS13_1_2_2021_06
+Resources and methods:    /upload  POST  Upload-File (Lambda proxy on)
+                          /files   GET   List-Files  (Lambda proxy on)
+Stage name:               prod
+
+CORS, Access-Control-Allow-Headers (delete the long default first):
+content-type
+
+CORS, Access-Control-Allow-Origin:
+*
+
+
+=====================================================================
+WEBSITE SETTINGS FILE (Part 1 Task 11, Part 2 Step 4)
+Replace the whole line in ui/config.js. Put your own invoke URL between the
+quotes. No slash after prod.
+=====================================================================
+const API_URL = "https://YOUR-API-ID.execute-api.us-east-1.amazonaws.com/prod";
+
+
+=====================================================================
+EC2 ADMIN SERVER (Part 1, Task 12)
+=====================================================================
+AMI:                      Ubuntu Server 26.04 LTS
+Instance type:            t3.micro
+Key pair:                 vockey
+VPC and subnet:           cloudvault-vpc, public-1
+Auto-assign public IP:    Enable
+Security group:           web-sg (select existing)
+IAM instance profile:     LabInstanceProfile
+User data file:           admin/user-data.sh (Choose file)
+EC2 Instance Connect user: ubuntu
+
+Command to check the service in the terminal:
+sudo systemctl status cloudvault-admin
+
+
+=====================================================================
+NAMES USED IN PART 1
+=====================================================================
+VPC                       cloudvault-vpc          10.0.0.0/16
+Subnets                   public-1                us-east-1a   10.0.1.0/24
+                          private-1               us-east-1a   10.0.2.0/24
+                          private-2               us-east-1b   10.0.3.0/24
+Internet gateway          cloudvault-igw
+NAT gateway               cloudvault-nat          Zonal, in public-1
+Route tables              public-rt               0.0.0.0/0 to cloudvault-igw, public-1
+                          private-rt              0.0.0.0/0 to cloudvault-nat, private-1 and private-2
+Security groups           web-sg                  HTTP 80 and SSH 22 from anywhere
+                          lambda-sg               no inbound rules
+                          db-sg                   MYSQL/Aurora 3306 from web-sg and from lambda-sg
+DB subnet group           cloudvault-db-subnets
+Database                  cloudvault-db           MySQL 8.4.x, db.t3.micro, gp3 20 GiB
+                                                  user admin, initial database cloudvault
+                                                  Public access No, security group db-sg
+Buckets                   cloudvault-uploads-YOURNAME
+                          cloudvault-site-YOURNAME
+SNS topic                 CloudVault-Alerts       Standard
+Alarm                     CloudVault-Rejected-Uploads
+                          4XXError, Sum, 1 minute, Greater/Equal 1, notify CloudVault-Alerts
+Schedule                  CloudVault-Daily-Report rate(1 days), target Daily-Report, role LabRole
+
+
+=====================================================================
+PART 2 (CloudFormation)
+=====================================================================
+Stack name:               CloudVault-Stack
+Deployment bucket:        cloudvault-code-YOURNAME   (Block all public access stays on)
+Files to upload to it:    pymysql-layer.zip, upload_file.zip, list_files.zip,
+                          daily_report.zip, init_database.zip
+
+Parameters:
+StageName                 your first name in lowercase
+CodeBucketName            cloudvault-code-YOURNAME
+UploadBucketName          cloudvault-uploads2-YOURNAME
+WebsiteBucketName         cloudvault-site2-YOURNAME
+AlertEmail                your email address
+DBPassword                letters and numbers only, at least 8 characters
+Leave the rest at the defaults.
+
+Update step:              change UploadTimeout from 15 to 30
+Drift step:               change the alarm threshold from 1 to 5, then Detect drift
+
+Alarm name in Part 2:     STAGENAME-cloudvault-rejected-uploads
+Function names in Part 2: STAGENAME-Init-Database, STAGENAME-Upload-File,
+                          STAGENAME-List-Files, STAGENAME-Daily-Report
